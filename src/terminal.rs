@@ -1,6 +1,7 @@
 //! Git Bash / PowerShell 셸 프로세스들. 화면의 탭과 같은 id로 관리한다.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +9,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 
 use eframe::egui;
 use egui_term::{BackendSettings, PtyEvent, TerminalBackend};
+
+use crate::config::EnvVar;
 
 const GIT_BASH_PATH: &str = r"C:\Program Files\Git\bin\bash.exe";
 const PWSH_PATH: &str = r"C:\Program Files\PowerShell\7\pwsh.exe";
@@ -61,15 +64,25 @@ impl Default for Terminals {
 }
 
 impl Terminals {
-    pub fn open(&mut self, id: u64, shell: Shell, working_directory: Option<&Path>, ctx: &egui::Context) -> Result<(), String> {
+    /// 셸을 띄운다. env_vars는 앞에서부터 차례로 적용되므로 뒤의 값이 앞의 같은 이름을 덮어쓴다.
+    pub fn open(
+        &mut self,
+        id: u64,
+        shell: Shell,
+        working_directory: Option<&Path>,
+        env_vars: &[EnvVar],
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
         let (program, args) = shell.command()?;
         let settings = BackendSettings {
             shell: program,
             args,
             working_directory: working_directory.map(PathBuf::from),
         };
-        let backend = TerminalBackend::new(id, ctx.clone(), self.event_sender.clone(), settings)
-            .map_err(|e| format!("{} 실행 실패: {e}", shell.label()))?;
+        let backend = with_env_vars(env_vars, || {
+            TerminalBackend::new(id, ctx.clone(), self.event_sender.clone(), settings)
+        })
+        .map_err(|e| format!("{} 실행 실패: {e}", shell.label()))?;
         self.backends.insert(id, backend);
         Ok(())
     }
@@ -104,5 +117,76 @@ impl Terminals {
 
     pub fn get_mut(&mut self, id: u64) -> Option<&mut TerminalBackend> {
         self.backends.get_mut(&id)
+    }
+}
+
+/// 환경변수를 이 프로세스에 잠시 설정한 채로 spawn을 실행하고, 끝나면 원래 값으로 되돌린다.
+///
+/// egui_term은 셸에 환경변수를 넘기는 설정이 없어서, 자식 프로세스가 만들어지는 순간의
+/// 부모 환경을 물려받는 점을 이용한다. 이름이 비었거나 쓸 수 없는 글자가 있는 항목은 건너뛴다.
+fn with_env_vars<T>(env_vars: &[EnvVar], spawn: impl FnOnce() -> T) -> T {
+    let valid = env_vars.iter().filter(|var| {
+        let name = var.name.trim();
+        !name.is_empty() && !name.contains(['=', '\0']) && !var.value.contains('\0')
+    });
+    let mut previous: Vec<(String, Option<OsString>)> = Vec::new();
+    for var in valid {
+        let name = var.name.trim().to_owned();
+        let value = expand_env_vars(&var.value);
+        previous.push((name.clone(), std::env::var_os(&name)));
+        // SAFETY: Windows는 환경변수 읽기·쓰기를 OS가 직렬화하므로 다른 스레드와 겹쳐도 메모리 안전하다.
+        // 이 프로그램에서 그 사이 프로세스를 띄우는 다른 스레드는 없다.
+        unsafe { std::env::set_var(&name, value) };
+    }
+    let result = spawn();
+    // 같은 이름이 여러 번 나왔을 수 있으므로 거꾸로 되돌려야 처음 값이 남는다.
+    for (name, value) in previous.into_iter().rev() {
+        // SAFETY: 위와 같다.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(&name, value),
+                None => std::env::remove_var(&name),
+            }
+        }
+    }
+    result
+}
+
+/// "%NAME%"을 지금 환경변수 값으로 바꾼다. 없는 변수는 그대로 둔다(cmd와 같은 동작).
+fn expand_env_vars(value: &str) -> String {
+    let mut expanded = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(found) => expanded.push_str(&found),
+                    Err(_) => expanded.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                expanded.push('%');
+                rest = after;
+            }
+        }
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_known_variables_only() {
+        // SAFETY: 테스트 전용 이름이라 다른 곳과 겹치지 않는다.
+        unsafe { std::env::set_var("MD_LIGHT_TEST_HOME", r"C:\java") };
+        assert_eq!(expand_env_vars(r"%MD_LIGHT_TEST_HOME%\bin;x"), r"C:\java\bin;x");
+        assert_eq!(expand_env_vars("%MD_LIGHT_NOT_SET%;50%"), "%MD_LIGHT_NOT_SET%;50%");
     }
 }

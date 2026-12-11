@@ -19,7 +19,7 @@ impl ViewerApp {
                 ui.spacing_mut().item_spacing.x = 16.0;
 
                 match self.active_tab_ref().map(|tab| &tab.kind) {
-                    Some(TabKind::Document { document, editing_markdown, cursor }) => {
+                    Some(TabKind::Document { document, editing_markdown, view, .. }) => {
                         ui.label(document.path.display().to_string());
                         if let Some(status) = &self.status {
                             ui.colored_label(ui.visuals().warn_fg_color, status);
@@ -28,7 +28,7 @@ impl ViewerApp {
                             ui.label(if document.read_only { "읽기 전용 (UTF-8 아님)" } else { "UTF-8" });
                             if document.is_markdown && !editing_markdown {
                                 ui.label("미리보기");
-                            } else if let Some((line, column)) = cursor {
+                            } else if let Some((line, column)) = view.cursor {
                                 ui.label(format!("줄 {line}, 열 {column}"));
                             }
                             if document.dirty {
@@ -39,10 +39,10 @@ impl ViewerApp {
                             }
                         });
                     }
-                    Some(TabKind::Terminal { title }) => {
+                    Some(TabKind::Terminal { title, .. }) => {
                         ui.label(format!("▶ {title}"));
                     }
-                    None => {
+                    Some(TabKind::Settings) | None => {
                         if let Some(status) = &self.status {
                             ui.colored_label(ui.visuals().warn_fg_color, status);
                         }

@@ -1,21 +1,25 @@
 [package]
 name = "md_light"
-version = "0.1.0"
+version = "0.0.2"
 edition = "2024"
 license = "MIT"
 
 [dependencies]
 # 메모리를 아끼기 위해 기본 기능(wgpu, accesskit, 시스템 폰트 등)을 끄고 glow(OpenGL) 렌더러만 사용한다.
 eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts"] }
-# 이미지 로딩(load-images)은 image 크레이트를 끌어오므로 제외한다.
-egui_commonmark = { version = "0.24", default-features = false, features = ["pulldown_cmark"] }
+# md 해석기. 화면은 src/markdown.rs에서 직접 그린다(글자 크기·줄 간격·자간을 설정대로 적용하려고).
+pulldown-cmark = { version = "0.13", default-features = false }
 rfd = { version = "0.18", default-features = false }
-# 터미널 위젯. crates.io 0.1.0은 egui 0.31용이라 egui 0.35를 지원하는 커밋에 고정한다.
-egui_term = { git = "https://github.com/Harzu/egui_term", rev = "31bbc7a" }
+# 터미널 위젯. 한글(IME) 입력을 고치려고 원본 커밋 31bbc7a를 복사해 한 곳 고친 것을 쓴다(vendor/egui_term/Cargo.toml 참고).
+egui_term = { path = "vendor/egui_term" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Shell"] }
 raw-window-handle = "0.6"
+
+[build-dependencies]
+# exe 아이콘 리소스를 넣는다. 빌드할 때만 쓴다.
+embed-resource = "3"
 
 [profile.release]
 opt-level = 3

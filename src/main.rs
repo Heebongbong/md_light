@@ -4,7 +4,10 @@
 mod app;
 mod config;
 mod document;
+mod file_ops;
+mod markdown;
 mod terminal;
+mod text_match;
 mod title_bar;
 mod tree;
 
@@ -26,7 +29,7 @@ fn main() -> eframe::Result {
     let start_path = std::env::args_os().nth(1).map(Into::into);
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 750.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1100.0, 750.0]).with_icon(window_icon()),
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
@@ -38,6 +41,11 @@ fn main() -> eframe::Result {
             Ok(Box::new(ViewerApp::new(&cc.egui_ctx, Config::load(), start_path)))
         }),
     )
+}
+
+/// 제목 표시줄·작업 표시줄 아이콘. 메모리를 아끼려고 원본(512px) 대신 128px 사본을 쓴다.
+fn window_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/window_icon.png")).expect("내장 아이콘은 올바른 PNG다")
 }
 
 fn add_fallback_fonts(ctx: &egui::Context) {

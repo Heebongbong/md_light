@@ -1,24 +1,37 @@
+mod confirm;
 mod editor;
+mod explorer;
+mod folder_switch;
+mod search;
 mod sidebar;
 mod status_bar;
+mod text_editor;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use eframe::egui;
 use egui::{Key, KeyboardShortcut, Modifiers};
-use egui_commonmark::CommonMarkCache;
 
 use crate::config::Config;
 use crate::document::Document;
 use crate::terminal::{Shell, Terminals};
+use crate::text_match;
 use crate::title_bar;
 use crate::tree::Node;
-use editor::{Tab, TabKind};
+use confirm::{AfterClose, Confirm};
+use editor::{Tab, TabKind, TabRename};
+use explorer::{FileClipboard, FileRename};
+use search::SearchPanel;
 use sidebar::{ProjectRename, SidebarView};
+use text_editor::{FindBar, GotoLine, Jump, TextView};
 
 const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
 const TOGGLE_EDIT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::E);
+const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+const GOTO_LINE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
+const PREVIOUS_TAB: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowLeft);
+const NEXT_TAB: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::ArrowRight);
 
 pub struct ViewerApp {
     config: Config,
@@ -26,15 +39,31 @@ pub struct ViewerApp {
     sidebar_view: SidebarView,
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
+    renaming_tab: Option<TabRename>,
+    /// 탭 바가 마지막으로 보이게 스크롤한 탭. 선택한 탭이 바뀌면 한 번 스크롤한다.
+    tab_bar_scrolled_to: Option<u64>,
     next_tab_id: u64,
     terminals: Terminals,
-    markdown_cache: CommonMarkCache,
     /// 파일을 열지 못했거나 저장에 실패했을 때 상태줄에 보여줄 메시지.
     status: Option<String>,
     /// 마지막으로 저장한 시각. 상태줄에 "저장됨"을 잠시 보여주는 데 쓴다.
     saved_at: Option<Instant>,
     window_title: String,
     renaming_project: Option<ProjectRename>,
+    /// 프로젝트 목록에서 끌고 있는 항목.
+    dragging_project: Option<usize>,
+    /// 설정의 프로젝트별 환경변수에서 고른 프로젝트.
+    env_project: Option<PathBuf>,
+    renaming_file: Option<FileRename>,
+    file_clipboard: Option<FileClipboard>,
+    search: SearchPanel,
+    /// 편집기 위의 찾기·바꾸기 막대. 탭을 바꿔도 검색어를 유지하도록 앱에 하나만 둔다.
+    find: Option<FindBar>,
+    goto_line: Option<GotoLine>,
+    /// 답을 기다리는 확인 창(저장 확인, 삭제 확인).
+    confirm: Option<Confirm>,
+    /// 저장 확인을 다 마치고 창을 닫는 중이다. 다음 닫기 요청은 막지 않는다.
+    exit_confirmed: bool,
     /// 제목 표시줄을 마지막으로 칠한 테마(다크 모드 여부). 테마가 바뀔 때만 다시 칠한다.
     title_bar_dark_mode: Option<bool>,
 }
@@ -48,22 +77,32 @@ impl ViewerApp {
             sidebar_view: SidebarView::Explorer,
             tabs: Vec::new(),
             active_tab: None,
+            renaming_tab: None,
+            tab_bar_scrolled_to: None,
             next_tab_id: 0,
             terminals: Terminals::default(),
-            markdown_cache: CommonMarkCache::default(),
             status: None,
             saved_at: None,
             window_title: String::new(),
             renaming_project: None,
+            dragging_project: None,
+            env_project: None,
+            renaming_file: None,
+            file_clipboard: None,
+            search: SearchPanel::default(),
+            find: None,
+            goto_line: None,
+            confirm: None,
+            exit_confirmed: false,
             title_bar_dark_mode: None,
         };
         app.apply_theme(ctx);
         if let Some(path) = start_path {
             if path.is_dir() {
-                app.open_folder(&path);
+                app.open_folder_with_tabs(&path);
             } else if path.is_file() {
                 if let Some(parent) = path.parent() {
-                    app.open_folder(parent);
+                    app.open_folder_with_tabs(parent);
                 }
                 app.open_file(&path);
             }
@@ -81,17 +120,13 @@ impl ViewerApp {
         }
     }
 
-    fn open_folder(&mut self, path: &Path) {
-        self.tree = Some(Node::root(path));
-    }
-
-    fn open_folder_dialog(&mut self) {
+    fn open_folder_dialog(&mut self, ctx: &egui::Context) {
         let mut dialog = rfd::FileDialog::new();
         if let Some(folder) = &self.config.default_folder {
             dialog = dialog.set_directory(folder);
         }
         if let Some(folder) = dialog.pick_folder() {
-            self.open_folder(&folder);
+            self.switch_folder(folder, ctx);
         }
     }
 
@@ -104,26 +139,58 @@ impl ViewerApp {
         match Document::open(path) {
             Ok(document) => {
                 self.status = document.read_only.then(|| "UTF-8이 아닌 파일이라 읽기 전용으로 엽니다".to_owned());
-                self.add_tab(TabKind::Document { document, editing_markdown: false, cursor: None });
+                self.add_tab(TabKind::Document {
+                    document,
+                    editing_markdown: false,
+                    view: TextView::default(),
+                    markdown_blocks: None,
+                });
             }
             Err(e) => self.status = Some(e.to_string()),
         }
     }
 
+    /// 파일을 열고 편집 화면에서 line번째 줄(1부터)의 [start, end) 글자를 선택한다. 검색 결과에서 쓴다.
+    fn open_file_at(&mut self, path: &Path, line: usize, start: usize, end: usize) {
+        self.open_file(path);
+        let Some(TabKind::Document { document, editing_markdown, view, .. }) = self.active_tab_mut().map(|t| &mut t.kind)
+        else {
+            return;
+        };
+        if document.path != path {
+            return;
+        }
+        *editing_markdown = true;
+        let line_start = text_match::line_start_char(&document.text, line);
+        view.jump = Some(Jump { start: line_start + start, end: line_start + end, focus: true });
+    }
+
     /// 탐색기에 연 폴더에서 셸을 새 탭으로 띄운다.
     fn open_terminal(&mut self, shell: Shell, ctx: &egui::Context) {
         let id = self.next_tab_id;
-        let working_directory = self.tree.as_ref().map(|tree| tree.path());
-        match self.terminals.open(id, shell, working_directory, ctx) {
-            Ok(()) => self.add_tab(TabKind::Terminal { title: shell.label().to_owned() }),
+        let folder = self.current_folder().map(Path::to_path_buf);
+        // 공통 환경변수 뒤에 지금 연 폴더의 프로젝트 환경변수를 붙여, 같은 이름이면 프로젝트 값이 이긴다.
+        let project = self.config.projects.iter().find(|project| Some(&project.path) == folder.as_ref());
+        let env_vars: Vec<_> =
+            self.config.env_vars.iter().chain(project.into_iter().flat_map(|p| &p.env_vars)).cloned().collect();
+        match self.terminals.open(id, shell, folder.as_deref(), &env_vars, ctx) {
+            Ok(()) => self.add_tab(TabKind::Terminal { title: shell.label().to_owned(), folder }),
             Err(e) => self.status = Some(e),
+        }
+    }
+
+    /// 설정 탭을 연다. 이미 열려 있으면 그 탭으로 이동한다.
+    fn open_settings(&mut self) {
+        match self.tabs.iter().find(|tab| matches!(tab.kind, TabKind::Settings)) {
+            Some(tab) => self.active_tab = Some(tab.id),
+            None => self.add_tab(TabKind::Settings),
         }
     }
 
     fn add_tab(&mut self, kind: TabKind) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        self.tabs.push(Tab { id, kind });
+        self.tabs.push(Tab { id, kind, pinned: false, label: None });
         self.active_tab = Some(id);
     }
 
@@ -151,6 +218,13 @@ impl ViewerApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // 탭 이동은 터미널 탭에서도 쓰도록, 셸보다 먼저 가로챈다.
+        if ctx.input_mut(|i| i.consume_shortcut(&PREVIOUS_TAB)) {
+            self.activate_neighbor_tab(false);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&NEXT_TAB)) {
+            self.activate_neighbor_tab(true);
+        }
         // 터미널에서는 Ctrl+S, Ctrl+E를 셸이 써야 하므로 파일 탭일 때만 가로챈다.
         if self.active_tab_ref().and_then(Tab::document).is_some() {
             if ctx.input_mut(|i| i.consume_shortcut(&SAVE)) {
@@ -161,23 +235,51 @@ impl ViewerApp {
                     *editing_markdown = !*editing_markdown;
                 }
             }
+            // 찾기·줄 이동은 편집 화면에서만 되므로 md 보기 중이면 편집으로 바꾼다.
+            if ctx.input_mut(|i| i.consume_shortcut(&FIND)) {
+                self.show_editing_view();
+                match &mut self.find {
+                    Some(bar) => bar.focus(),
+                    None => self.find = Some(FindBar::new()),
+                }
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&GOTO_LINE)) {
+                self.show_editing_view();
+                self.goto_line = Some(GotoLine::new());
+            }
         }
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.confirm_all_unsaved() {
+            let unsaved: Vec<u64> =
+                self.tabs.iter().filter(|tab| tab.document().is_some_and(|d| d.dirty)).map(|tab| tab.id).collect();
+            // 다음에 이 폴더를 열면 지금 탭들이 다시 열리도록 기억한다. 저장 확인 중에 탭이 닫히기 전에 기록해야 한다.
+            if !self.exit_confirmed && self.confirm.is_none() {
+                self.remember_tabs(true);
+            }
+            if self.exit_confirmed || unsaved.is_empty() {
                 // 셸이 살아 있으면 의사 콘솔(ConPTY) 정리가 끝나지 않아 프로그램이 종료되지 않는다.
                 self.terminals.kill_all();
             } else {
+                // 저장하지 않은 파일만 차례로 물어본다. 중간에 취소하면 나머지 탭은 그대로 남는다.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.confirm.is_none() {
+                    self.close_tabs_in_order(unsaved, AfterClose::CloseWindow, ctx);
+                }
             }
         }
     }
 
-    /// 창을 닫기 전에 저장하지 않은 파일마다 물어본다. 닫아도 되면 true.
-    fn confirm_all_unsaved(&mut self) -> bool {
-        self.tabs
-            .iter_mut()
-            .filter_map(Tab::document_mut)
-            .all(editor::confirm_close_document)
+    /// 이전·다음 탭으로 간다. 끝에서는 반대쪽 끝으로 돌아간다.
+    fn activate_neighbor_tab(&mut self, forward: bool) {
+        let count = self.tabs.len();
+        let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active_tab) else { return };
+        let next = if forward { (index + 1) % count } else { (index + count - 1) % count };
+        self.active_tab = Some(self.tabs[next].id);
+    }
+
+    fn show_editing_view(&mut self) {
+        if let Some(TabKind::Document { editing_markdown, .. }) = self.active_tab_mut().map(|t| &mut t.kind) {
+            *editing_markdown = true;
+        }
     }
 
     fn active_tab_ref(&self) -> Option<&Tab> {
@@ -207,6 +309,7 @@ impl eframe::App for ViewerApp {
         self.show_activity_bar(ui);
         self.show_side_panel(ui);
         self.show_editor(ui);
+        self.show_confirm(&ctx);
         self.update_window_title(&ctx);
     }
 }

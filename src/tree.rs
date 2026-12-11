@@ -26,31 +26,103 @@ impl Node {
         &self.path
     }
 
-    /// 트리를 그리고, 사용자가 클릭한 파일 경로를 반환한다.
-    pub fn show(&mut self, ui: &mut egui::Ui, selected: Option<&Path>) -> Option<PathBuf> {
-        let mut clicked = None;
-        self.show_inner(ui, selected, &mut clicked);
-        clicked
+    /// 트리를 그리고, 사용자가 클릭하거나 우클릭 메뉴에서 고른 동작을 반환한다.
+    /// can_paste는 잘라내기·복사해 둔 항목이 있는지다.
+    pub fn show(&mut self, ui: &mut egui::Ui, selected: Option<&Path>, can_paste: bool) -> Option<TreeAction> {
+        let mut action = None;
+        self.show_inner(ui, selected, can_paste, true, &mut action);
+        action
     }
 
-    fn show_inner(&mut self, ui: &mut egui::Ui, selected: Option<&Path>, clicked: &mut Option<PathBuf>) {
-        if self.is_dir {
-            egui::CollapsingHeader::new(format!("📁 {}", self.name))
-                .id_salt(&self.path)
-                .show(ui, |ui| {
-                    let path = &self.path;
-                    let children = self.children.get_or_insert_with(|| read_children(path));
-                    for child in children {
-                        child.show_inner(ui, selected, clicked);
-                    }
-                });
+    fn show_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected: Option<&Path>,
+        can_paste: bool,
+        is_root: bool,
+        action: &mut Option<TreeAction>,
+    ) {
+        let response = if self.is_dir {
+            // egui의 CollapsingHeader는 제목을 자르지 않으므로, 펼침 버튼과 이름을 직접 그려 긴 이름을 "…"로 자른다.
+            // id는 예전 CollapsingHeader와 같게 만들어 펼쳐 둔 상태를 그대로 쓴다.
+            let id = ui.make_persistent_id(&self.path);
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+            let header = ui.horizontal(|ui| {
+                state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+                ui.add(egui::Label::new(format!("📁 {}", self.name)).sense(egui::Sense::click()).selectable(false))
+            });
+            let label = header.inner;
+            if label.clicked() {
+                state.toggle(ui);
+            }
+            let (path, children) = (&self.path, &mut self.children);
+            state.show_body_indented(&header.response, ui, |ui| {
+                for child in children.get_or_insert_with(|| read_children(path)) {
+                    child.show_inner(ui, selected, can_paste, false, action);
+                }
+            });
+            label
         } else {
             let is_selected = selected == Some(self.path.as_path());
-            if ui.selectable_label(is_selected, &self.name).clicked() {
-                *clicked = Some(self.path.clone());
+            let response = ui.selectable_label(is_selected, &self.name);
+            if response.clicked() {
+                *action = Some(TreeAction::Open(self.path.clone()));
+            }
+            response
+        };
+        response.context_menu(|ui| {
+            if let Some(chosen) = self.context_menu(ui, can_paste, is_root) {
+                *action = Some(chosen);
+                ui.close();
+            }
+        });
+    }
+
+    /// 루트 폴더는 이름 변경·잘라내기·복사·삭제를 할 수 없다.
+    fn context_menu(&self, ui: &mut egui::Ui, can_paste: bool, is_root: bool) -> Option<TreeAction> {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        let path = || self.path.clone();
+        let mut chosen = None;
+        if !self.is_dir && ui.button("파일 열기").clicked() {
+            chosen = Some(TreeAction::Open(path()));
+        }
+        if !is_root && ui.button("이름 변경").clicked() {
+            chosen = Some(TreeAction::Rename(path()));
+        }
+        if ui.button("파일 탐색기로 열기").clicked() {
+            chosen = Some(TreeAction::Reveal(path()));
+        }
+        ui.separator();
+        if !is_root && ui.button("잘라내기").clicked() {
+            chosen = Some(TreeAction::Cut(path()));
+        }
+        if !is_root && ui.button("복사").clicked() {
+            chosen = Some(TreeAction::Copy(path()));
+        }
+        if ui.add_enabled(can_paste, egui::Button::new("붙여넣기")).clicked() {
+            // 파일에서 붙여넣으면 그 파일이 있는 폴더에 넣는다.
+            let dir = if self.is_dir { path() } else { self.path.parent().map_or_else(path, Path::to_path_buf) };
+            chosen = Some(TreeAction::Paste(dir));
+        }
+        if !is_root {
+            ui.separator();
+            if ui.button("삭제").clicked() {
+                chosen = Some(TreeAction::Delete(path()));
             }
         }
+        chosen
     }
+}
+
+pub enum TreeAction {
+    Open(PathBuf),
+    Rename(PathBuf),
+    Reveal(PathBuf),
+    Cut(PathBuf),
+    Copy(PathBuf),
+    /// 붙여넣을 폴더.
+    Paste(PathBuf),
+    Delete(PathBuf),
 }
 
 /// 폴더 먼저, 그다음 파일을 이름순으로 정렬해 반환한다.

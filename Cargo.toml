@@ -1,0 +1,25 @@
+[package]
+name = "md_light"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+# 메모리를 아끼기 위해 기본 기능(wgpu, accesskit, 시스템 폰트 등)을 끄고 glow(OpenGL) 렌더러만 사용한다.
+eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts"] }
+# 이미지 로딩(load-images)은 image 크레이트를 끌어오므로 제외한다.
+egui_commonmark = { version = "0.24", default-features = false, features = ["pulldown_cmark"] }
+rfd = { version = "0.18", default-features = false }
+# 터미널 위젯. crates.io 0.1.0은 egui 0.31용이라 egui 0.35를 지원하는 커밋에 고정한다.
+egui_term = { git = "https://github.com/Harzu/egui_term", rev = "31bbc7a" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
+raw-window-handle = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

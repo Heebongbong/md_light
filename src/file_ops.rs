@@ -74,6 +74,16 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Windows에 연결된 기본 프로그램으로 파일을 연다(예: .xlsx는 엑셀).
+pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    // explorer에 파일 경로를 넘기면 연결 프로그램으로 연다.
+    Command::new("explorer")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("파일을 열 수 없습니다: {e}"))
+}
+
 /// Windows 탐색기를 열고 그 항목을 선택해 보여준다.
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     // explorer는 따옴표로 통째로 감싼 인자를 해석하지 못해서 raw_arg로 넘긴다.

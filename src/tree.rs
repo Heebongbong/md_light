@@ -83,8 +83,8 @@ impl Node {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         let path = || self.path.clone();
         let mut chosen = None;
-        if !self.is_dir && ui.button("파일 열기").clicked() {
-            chosen = Some(TreeAction::Open(path()));
+        if !self.is_dir && ui.button("파일 열기").on_hover_text("기본 프로그램으로 엽니다").clicked() {
+            chosen = Some(TreeAction::OpenWithDefaultApp(path()));
         }
         if !is_root && ui.button("이름 변경").clicked() {
             chosen = Some(TreeAction::Rename(path()));
@@ -115,7 +115,10 @@ impl Node {
 }
 
 pub enum TreeAction {
+    /// 편집기 탭으로 연다(트리에서 클릭).
     Open(PathBuf),
+    /// Windows에 연결된 기본 프로그램으로 연다(우클릭 메뉴).
+    OpenWithDefaultApp(PathBuf),
     Rename(PathBuf),
     Reveal(PathBuf),
     Cut(PathBuf),

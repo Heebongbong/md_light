@@ -62,6 +62,7 @@ impl ViewerApp {
                 self.renaming_file = Some(FileRename { path, name, focus_given: false });
                 Ok(())
             }
+            TreeAction::OpenWithDefaultApp(path) => file_ops::open_with_default_app(&path),
             TreeAction::Reveal(path) => file_ops::reveal_in_explorer(&path),
             TreeAction::Cut(path) => {
                 self.file_clipboard = Some(FileClipboard { path, cut: true });

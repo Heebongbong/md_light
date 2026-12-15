@@ -42,7 +42,7 @@ impl ViewerApp {
                     Some(TabKind::Terminal { title, .. }) => {
                         ui.label(format!("▶ {title}"));
                     }
-                    Some(TabKind::Settings) | None => {
+                    Some(TabKind::Settings | TabKind::GitLog(_)) | None => {
                         if let Some(status) = &self.status {
                             ui.colored_label(ui.visuals().warn_fg_color, status);
                         }

@@ -38,6 +38,7 @@ impl ViewerApp {
     /// 폴더를 열고, 그 폴더에서 예전에 열어 둔 파일 탭을 다시 연다. 이미 열린 파일(고정 탭)은 건너뛴다.
     pub(super) fn open_folder_with_tabs(&mut self, path: &Path) {
         self.tree = Some(Node::root(path));
+        self.reload_git_status();
         let Some(remembered) = self.config.folder_tabs.get(path).cloned() else { return };
         for file in remembered.files.iter().filter(|file| file.is_file()) {
             self.open_file(file);

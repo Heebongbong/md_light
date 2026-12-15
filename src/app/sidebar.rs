@@ -3,7 +3,7 @@
 use eframe::egui;
 
 use super::ViewerApp;
-use super::editor::{TabKind, help_icon};
+use super::editor::{GIT_ICON, TabKind, help_icon};
 use crate::config::{EnvVar, Project, TextLayout};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -55,6 +55,10 @@ impl ViewerApp {
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 10));
         egui::Panel::left("activity_bar").resizable(false).exact_size(48.0).frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
+            // 아래 icon_button이 self를 빌리므로 Git 탭 상태는 미리 읽고, 클릭 처리는 나중에 한다.
+            let git_open = matches!(self.active_tab_ref().map(|tab| &tab.kind), Some(TabKind::GitLog(_)));
+            let mut git_clicked = false;
+            let mut sync_clicked = false;
             let mut icon_button = |ui: &mut egui::Ui, view: SidebarView| {
                 let text = egui::RichText::new(view.icon()).size(22.0);
                 let response = ui.selectable_label(self.sidebar_view == view, text).on_hover_text(view.label());
@@ -66,7 +70,25 @@ impl ViewerApp {
                 icon_button(ui, SidebarView::Explorer);
                 icon_button(ui, SidebarView::Search);
                 icon_button(ui, SidebarView::Projects);
+                // 설정처럼 넓게 보도록 사이드 패널이 아니라 편집 영역의 탭으로 연다.
+                let text = egui::RichText::new(GIT_ICON).size(22.0);
+                let response = ui.selectable_label(git_open, text).on_hover_text("Git 그래프
+우클릭: 동기화");
+                git_clicked = response.clicked();
+                response.context_menu(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    if ui.button("동기화").on_hover_text("탐색기 색과 Git 그래프를 다시 읽습니다").clicked() {
+                        sync_clicked = true;
+                        ui.close();
+                    }
+                });
             });
+            if git_clicked {
+                self.open_git_log();
+            }
+            if sync_clicked {
+                self.sync_git();
+            }
             // 설정은 넓게 보도록 사이드 패널이 아니라 편집 영역의 탭으로 연다.
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                 let settings_open = matches!(self.active_tab_ref().map(|tab| &tab.kind), Some(TabKind::Settings));

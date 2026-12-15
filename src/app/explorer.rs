@@ -7,6 +7,8 @@ use eframe::egui;
 use super::ViewerApp;
 use super::confirm::Confirm;
 use crate::file_ops;
+use crate::git_status::GitStatus;
+use crate::git_watch::GitWatcher;
 use crate::tree::TreeAction;
 
 /// 잘라내기·복사로 기억해 둔 항목. 프로그램 안에서만 쓰며 Windows 클립보드와는 별개다.
@@ -30,6 +32,8 @@ impl ViewerApp {
                 self.open_folder_dialog(ui.ctx());
             }
             if self.tree.is_some() && ui.button("새로고침").clicked() {
+                // 폴더를 연 뒤 git init 했을 수도 있으니 .git 감시도 다시 시작한다.
+                self.watched_folder = None;
                 self.refresh_tree();
             }
         });
@@ -42,7 +46,7 @@ impl ViewerApp {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             if let Some(tree) = self.tree.as_mut() {
-                action = tree.show(ui, selected.as_deref(), can_paste);
+                action = tree.show(ui, selected.as_deref(), can_paste, &self.git_status);
             }
         });
         if let Some(action) = action {
@@ -154,5 +158,31 @@ impl ViewerApp {
         if let Some(root) = self.current_folder().map(Path::to_path_buf) {
             self.tree = Some(crate::tree::Node::root(&root));
         }
+        self.reload_git_status();
+    }
+
+    pub(super) fn reload_git_status(&mut self) {
+        self.git_status = self.current_folder().map(GitStatus::load).unwrap_or_default();
+    }
+
+    /// 지금 폴더의 .git을 감시하고, git 작업이 있었으면 탐색기 색을 다시 읽고 Git 탭은 다음에 보일 때 다시 읽게 한다.
+    pub(super) fn watch_git(&mut self, ctx: &egui::Context) {
+        let folder = self.current_folder().map(Path::to_path_buf);
+        if folder != self.watched_folder {
+            self.git_watcher = folder.as_deref().and_then(|folder| GitWatcher::start(folder, ctx));
+            self.watched_folder = folder;
+        }
+        if self.git_watcher.as_ref().is_some_and(|watcher| watcher.take_change(ctx)) {
+            self.reload_git_status();
+            self.mark_git_log_stale();
+        }
+    }
+
+    /// 아이콘 바 Git 버튼의 우클릭 "동기화". 감시로 못 잡는 변경(다른 프로그램의 파일 수정, git init 등)을 반영한다.
+    pub(super) fn sync_git(&mut self) {
+        // 다음 프레임에 .git 감시를 다시 시작한다.
+        self.watched_folder = None;
+        self.reload_git_status();
+        self.mark_git_log_stale();
     }
 }

@@ -5,6 +5,7 @@ use egui_term::{BackendCommand, TerminalBackend, TerminalView};
 
 use super::ViewerApp;
 use super::confirm::AfterClose;
+use super::git_view::{self, GitView};
 use super::text_editor::{self, FindBar, GotoLine, TextView};
 use crate::config::{Config, TextLayout};
 use crate::document::Document;
@@ -47,20 +48,22 @@ pub enum TabKind {
     },
     /// 설정 화면. 하나만 연다.
     Settings,
+    /// 커밋 그래프. 하나만 연다.
+    GitLog(GitView),
 }
 
 impl Tab {
     pub fn document(&self) -> Option<&Document> {
         match &self.kind {
             TabKind::Document { document, .. } => Some(document),
-            TabKind::Terminal { .. } | TabKind::Settings => None,
+            TabKind::Terminal { .. } | TabKind::Settings | TabKind::GitLog(_) => None,
         }
     }
 
     pub fn document_mut(&mut self) -> Option<&mut Document> {
         match &mut self.kind {
             TabKind::Document { document, .. } => Some(document),
-            TabKind::Terminal { .. } | TabKind::Settings => None,
+            TabKind::Terminal { .. } | TabKind::Settings | TabKind::GitLog(_) => None,
         }
     }
 
@@ -70,6 +73,7 @@ impl Tab {
             TabKind::Document { document, .. } => document.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             TabKind::Terminal { title, .. } => title.clone(),
             TabKind::Settings => "설정".to_owned(),
+            TabKind::GitLog(_) => "Git".to_owned(),
         }
     }
 
@@ -87,6 +91,7 @@ impl Tab {
                 _ => format!("▶ {name}"),
             },
             TabKind::Settings => format!("⚙ {name}"),
+            TabKind::GitLog(_) => format!("{GIT_ICON} {name}"),
         };
         if self.pinned { format!("📌 {title}") } else { title }
     }
@@ -96,10 +101,13 @@ impl Tab {
         match &self.kind {
             TabKind::Document { document, .. } => Some(document.path.display().to_string()),
             TabKind::Terminal { title, .. } => self.label.as_ref().map(|_| title.clone()),
-            TabKind::Settings => None,
+            TabKind::Settings | TabKind::GitLog(_) => None,
         }
     }
 }
+
+/// 좌측 아이콘 바와 탭 이름에 쓰는 Git 아이콘.
+pub const GIT_ICON: &str = "🔀";
 
 /// md 보기/편집 전환 옆 (?)에 마우스를 올리면 보여주는 단축키 안내.
 const SHORTCUT_HELP: &str =
@@ -172,6 +180,7 @@ impl ViewerApp {
                         self.show_settings(ui);
                     });
                 }
+                TabKind::GitLog(view) => git_view::show_git_view(ui, view),
             }
             self.zoom_with_ctrl_wheel(ui);
         });

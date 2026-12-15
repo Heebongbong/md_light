@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 
+use crate::git_status::GitStatus;
+
+/// 이름 오른쪽에 git 상태 글자(M·A·U)를 놓을 자리.
+const BADGE_WIDTH: f32 = 16.0;
+
 pub struct Node {
     path: PathBuf,
     name: String,
@@ -27,10 +32,16 @@ impl Node {
     }
 
     /// 트리를 그리고, 사용자가 클릭하거나 우클릭 메뉴에서 고른 동작을 반환한다.
-    /// can_paste는 잘라내기·복사해 둔 항목이 있는지다.
-    pub fn show(&mut self, ui: &mut egui::Ui, selected: Option<&Path>, can_paste: bool) -> Option<TreeAction> {
+    /// can_paste는 잘라내기·복사해 둔 항목이 있는지다. git 상태에 따라 이름에 색을 넣는다.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected: Option<&Path>,
+        can_paste: bool,
+        git: &GitStatus,
+    ) -> Option<TreeAction> {
         let mut action = None;
-        self.show_inner(ui, selected, can_paste, true, &mut action);
+        self.show_inner(ui, selected, can_paste, git, true, &mut action);
         action
     }
 
@@ -39,18 +50,31 @@ impl Node {
         ui: &mut egui::Ui,
         selected: Option<&Path>,
         can_paste: bool,
+        git: &GitStatus,
         is_root: bool,
         action: &mut Option<TreeAction>,
     ) {
+        let status = git.get(&self.path);
+        let color = status.map(|status| status.color(ui.visuals().dark_mode));
+        let badge = status.and_then(|status| status.badge(self.is_dir));
+        let right = ui.max_rect().right();
         let response = if self.is_dir {
             // egui의 CollapsingHeader는 제목을 자르지 않으므로, 펼침 버튼과 이름을 직접 그려 긴 이름을 "…"로 자른다.
             // id는 예전 CollapsingHeader와 같게 만들어 펼쳐 둔 상태를 그대로 쓴다.
             let id = ui.make_persistent_id(&self.path);
             let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
-            let header = ui.horizontal(|ui| {
-                state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
-                ui.add(egui::Label::new(format!("📁 {}", self.name)).sense(egui::Sense::click()).selectable(false))
-            });
+            let header = ui.scope(|ui| {
+                ui.set_max_width(ui.available_width() - BADGE_WIDTH);
+                ui.horizontal(|ui| {
+                    state.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
+                    let mut text = egui::RichText::new(format!("📁 {}", self.name));
+                    if let Some(color) = color {
+                        text = text.color(color);
+                    }
+                    ui.add(egui::Label::new(text).sense(egui::Sense::click()).selectable(false))
+                })
+            })
+            .inner;
             let label = header.inner;
             if label.clicked() {
                 state.toggle(ui);
@@ -58,18 +82,32 @@ impl Node {
             let (path, children) = (&self.path, &mut self.children);
             state.show_body_indented(&header.response, ui, |ui| {
                 for child in children.get_or_insert_with(|| read_children(path)) {
-                    child.show_inner(ui, selected, can_paste, false, action);
+                    child.show_inner(ui, selected, can_paste, git, false, action);
                 }
             });
             label
         } else {
             let is_selected = selected == Some(self.path.as_path());
-            let response = ui.selectable_label(is_selected, &self.name);
+            let mut text = egui::RichText::new(&self.name);
+            if let Some(color) = color {
+                text = text.color(color);
+            }
+            let response = ui
+                .scope(|ui| {
+                    ui.set_max_width(ui.available_width() - BADGE_WIDTH);
+                    ui.selectable_label(is_selected, text)
+                })
+                .inner;
             if response.clicked() {
                 *action = Some(TreeAction::Open(self.path.clone()));
             }
             response
         };
+        if let (Some(badge), Some(color)) = (badge, color) {
+            let position = egui::pos2(right - BADGE_WIDTH / 2.0, response.rect.center().y);
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            ui.painter().text(position, egui::Align2::CENTER_CENTER, badge, font, color);
+        }
         response.context_menu(|ui| {
             if let Some(chosen) = self.context_menu(ui, can_paste, is_root) {
                 *action = Some(chosen);

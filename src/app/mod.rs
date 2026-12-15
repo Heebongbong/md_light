@@ -2,6 +2,7 @@ mod confirm;
 mod editor;
 mod explorer;
 mod folder_switch;
+mod git_view;
 mod search;
 mod sidebar;
 mod status_bar;
@@ -15,6 +16,8 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 
 use crate::config::Config;
 use crate::document::Document;
+use crate::git_status::GitStatus;
+use crate::git_watch::GitWatcher;
 use crate::terminal::{Shell, Terminals};
 use crate::text_match;
 use crate::title_bar;
@@ -36,6 +39,12 @@ const NEXT_TAB: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Ar
 pub struct ViewerApp {
     config: Config,
     tree: Option<Node>,
+    /// 탐색기 이름 색. 트리를 새로 읽거나 파일을 저장할 때 다시 읽는다.
+    git_status: GitStatus,
+    /// 지금 폴더의 .git 감시. git 저장소가 아니면 None.
+    git_watcher: Option<GitWatcher>,
+    /// git_watcher를 만든 폴더. 탐색기 폴더가 바뀌면 감시를 다시 시작한다.
+    watched_folder: Option<PathBuf>,
     sidebar_view: SidebarView,
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
@@ -64,6 +73,8 @@ pub struct ViewerApp {
     confirm: Option<Confirm>,
     /// 저장 확인을 다 마치고 창을 닫는 중이다. 다음 닫기 요청은 막지 않는다.
     exit_confirmed: bool,
+    /// 직전 프레임에 창이 포커스를 갖고 있었는지. 다른 창(git bash 등)에서 돌아오면 git 상태를 다시 읽는다.
+    window_focused: bool,
     /// 제목 표시줄을 마지막으로 칠한 테마(다크 모드 여부). 테마가 바뀔 때만 다시 칠한다.
     title_bar_dark_mode: Option<bool>,
 }
@@ -74,6 +85,9 @@ impl ViewerApp {
         let mut app = ViewerApp {
             config,
             tree: None,
+            git_status: GitStatus::default(),
+            git_watcher: None,
+            watched_folder: None,
             sidebar_view: SidebarView::Explorer,
             tabs: Vec::new(),
             active_tab: None,
@@ -94,6 +108,7 @@ impl ViewerApp {
             goto_line: None,
             confirm: None,
             exit_confirmed: false,
+            window_focused: true,
             title_bar_dark_mode: None,
         };
         app.apply_theme(ctx);
@@ -200,6 +215,7 @@ impl ViewerApp {
             Ok(()) => {
                 self.status = None;
                 self.saved_at = Some(Instant::now());
+                self.reload_git_status();
             }
             Err(e) => self.status = Some(e),
         }
@@ -303,6 +319,12 @@ impl eframe::App for ViewerApp {
         for id in self.terminals.poll_exited() {
             self.remove_tab(id);
         }
+        self.watch_git(&ctx);
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.window_focused {
+            self.reload_git_status();
+        }
+        self.window_focused = focused;
         self.handle_shortcuts(&ctx);
         // 상태줄은 창 전체 폭을 쓰도록 좌측 패널들보다 먼저 배치한다.
         self.show_status_bar(ui);

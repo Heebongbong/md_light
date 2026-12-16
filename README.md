@@ -199,6 +199,9 @@ md 원문 편집 화면과 일반 텍스트 파일이 이 편집기로 열립니
 
 [Rust](https://rustup.rs/)(MSVC)를 설치한 뒤 `cargo build --release`를 실행하면 `target/release/md_light.exe`가 만들어집니다.
 
+- 개발 중: `cargo run` (디버그 빌드, `target/debug`)
+- 배포할 때: `python tools/dist.py` — 릴리스 빌드 후 `target/dist/md_light-v{버전}-windows-x64.exe`와 `THIRD_PARTY_LICENSES.txt`를 모읍니다. 버전은 `Cargo.toml`에서 읽습니다.
+
 ## 라이선스
 
 md_light는 [MIT](LICENSE) 라이선스입니다.

@@ -41,6 +41,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             add_fallback_fonts(&cc.egui_ctx);
+            // 디버그 빌드에서만 켜지는 경고. 폴더를 접는 애니메이션 중에는 행이 밀리면서 같은 자리의 위젯 id가 바뀌어
+            // 실수가 아닌데도 빨간 테두리가 깜빡이므로 끈다(릴리스 빌드에는 이 설정 자체가 없다).
+            #[cfg(debug_assertions)]
+            cc.egui_ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = false);
             Ok(Box::new(ViewerApp::new(&cc.egui_ctx, Config::load(), start_path)))
         }),
     )

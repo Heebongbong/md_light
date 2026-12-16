@@ -4,6 +4,7 @@ use eframe::egui;
 
 use super::ViewerApp;
 use super::editor::{GIT_ICON, TabKind, help_icon};
+use super::focus::{FocusArea, list_navigation, paint_focus_outline, pressed_open_key, side_list_has_keyboard};
 use crate::config::{EnvVar, Project, TextLayout};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -31,6 +32,22 @@ impl SidebarView {
     }
 }
 
+/// 아이콘 바의 항목. 키보드(↑↓)로 고를 때 이 순서로 옮겨 다닌다.
+#[derive(Clone, Copy, PartialEq)]
+enum ActivityItem {
+    View(SidebarView),
+    Git,
+    Settings,
+}
+
+const ACTIVITY_ITEMS: [ActivityItem; 5] = [
+    ActivityItem::View(SidebarView::Explorer),
+    ActivityItem::View(SidebarView::Search),
+    ActivityItem::View(SidebarView::Projects),
+    ActivityItem::Git,
+    ActivityItem::Settings,
+];
+
 /// 이름 변경 중인 프로젝트.
 pub struct ProjectRename {
     index: usize,
@@ -53,56 +70,91 @@ enum ProjectAction {
 impl ViewerApp {
     pub(super) fn show_activity_bar(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(6, 10));
-        egui::Panel::left("activity_bar").resizable(false).exact_size(48.0).frame(frame).show(ui, |ui| {
+        let panel = egui::Panel::left("activity_bar").resizable(false).exact_size(48.0).frame(frame).show(ui, |ui| {
+            self.focus_area_on_click(ui, FocusArea::ActivityBar);
             ui.spacing_mut().item_spacing.y = 10.0;
-            // 아래 icon_button이 self를 빌리므로 Git 탭 상태는 미리 읽고, 클릭 처리는 나중에 한다.
-            let git_open = matches!(self.active_tab_ref().map(|tab| &tab.kind), Some(TabKind::GitLog(_)));
-            let mut git_clicked = false;
+            // 아래 item_button이 그리는 동안에는 self를 빌릴 수 없으므로 필요한 상태를 미리 읽고, 클릭 처리는 나중에 한다.
+            let active_kind = self.active_tab_ref().map(|tab| &tab.kind);
+            let git_open = matches!(active_kind, Some(TabKind::GitLog(_)));
+            let settings_open = matches!(active_kind, Some(TabKind::Settings));
+            let sidebar_view = self.sidebar_view;
+            let focused = self.focus_area == FocusArea::ActivityBar;
+            let cursor_item = focused.then(|| ACTIVITY_ITEMS[self.activity_cursor]);
+            let mut chosen = None;
             let mut sync_clicked = false;
-            let mut icon_button = |ui: &mut egui::Ui, view: SidebarView| {
-                let text = egui::RichText::new(view.icon()).size(22.0);
-                let response = ui.selectable_label(self.sidebar_view == view, text).on_hover_text(view.label());
-                if response.clicked() {
-                    self.sidebar_view = view;
+            let mut item_button = |ui: &mut egui::Ui, item: ActivityItem| {
+                let (icon, hover, selected) = match item {
+                    ActivityItem::View(view) => (view.icon(), view.label(), sidebar_view == view),
+                    ActivityItem::Git => (GIT_ICON, "Git 그래프\n우클릭: 동기화", git_open),
+                    ActivityItem::Settings => ("⚙", "설정", settings_open),
+                };
+                let response = ui.selectable_label(selected, egui::RichText::new(icon).size(22.0)).on_hover_text(hover);
+                if cursor_item == Some(item) {
+                    paint_focus_outline(ui, response.rect.expand(2.0));
                 }
+                if response.clicked() {
+                    chosen = Some(item);
+                }
+                response
             };
             ui.vertical_centered(|ui| {
-                icon_button(ui, SidebarView::Explorer);
-                icon_button(ui, SidebarView::Search);
-                icon_button(ui, SidebarView::Projects);
-                // 설정처럼 넓게 보도록 사이드 패널이 아니라 편집 영역의 탭으로 연다.
-                let text = egui::RichText::new(GIT_ICON).size(22.0);
-                let response = ui.selectable_label(git_open, text).on_hover_text("Git 그래프
-우클릭: 동기화");
-                git_clicked = response.clicked();
-                response.context_menu(|ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    if ui.button("동기화").on_hover_text("탐색기 색과 Git 그래프를 다시 읽습니다").clicked() {
-                        sync_clicked = true;
-                        ui.close();
+                for item in ACTIVITY_ITEMS.into_iter().filter(|item| *item != ActivityItem::Settings) {
+                    let response = item_button(ui, item);
+                    if item == ActivityItem::Git {
+                        response.context_menu(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            if ui.button("동기화").on_hover_text("탐색기 색과 Git 그래프를 다시 읽습니다").clicked() {
+                                sync_clicked = true;
+                                ui.close();
+                            }
+                        });
                     }
-                });
+                }
             });
-            if git_clicked {
-                self.open_git_log();
+            // 설정은 아래쪽 끝에 둔다.
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                item_button(ui, ActivityItem::Settings);
+            });
+
+            if focused {
+                let count = ACTIVITY_ITEMS.len();
+                let pressed = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+                if pressed(egui::Key::ArrowDown) {
+                    self.activity_cursor = (self.activity_cursor + 1) % count;
+                }
+                if pressed(egui::Key::ArrowUp) {
+                    self.activity_cursor = (self.activity_cursor + count - 1) % count;
+                }
+                if pressed_open_key(ui.ctx()).is_some() {
+                    chosen = Some(ACTIVITY_ITEMS[self.activity_cursor]);
+                }
+            }
+            if let Some(item) = chosen {
+                self.activity_cursor = ACTIVITY_ITEMS.iter().position(|i| *i == item).unwrap_or(0);
+                self.activate_item(item);
             }
             if sync_clicked {
                 self.sync_git();
             }
-            // 설정은 넓게 보도록 사이드 패널이 아니라 편집 영역의 탭으로 연다.
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                let settings_open = matches!(self.active_tab_ref().map(|tab| &tab.kind), Some(TabKind::Settings));
-                let text = egui::RichText::new("⚙").size(22.0);
-                if ui.selectable_label(settings_open, text).on_hover_text("설정").clicked() {
-                    self.open_settings();
-                }
-            });
         });
+        if self.focus_area == FocusArea::ActivityBar {
+            paint_focus_outline(ui, panel.response.rect);
+        }
+    }
+
+    fn activate_item(&mut self, item: ActivityItem) {
+        match item {
+            ActivityItem::View(view) => self.sidebar_view = view,
+            // Git 그래프와 설정은 넓게 보도록 사이드 패널이 아니라 편집 영역의 탭으로 연다.
+            ActivityItem::Git => self.open_git_log(),
+            ActivityItem::Settings => self.open_settings(),
+        }
     }
 
     pub(super) fn show_side_panel(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 10));
-        egui::Panel::left("side_panel").resizable(true).default_size(260.0).frame(frame).show(ui, |ui| {
+        let panel = egui::Panel::left("side_panel").resizable(true).default_size(260.0).frame(frame).show(ui, |ui| {
+            self.focus_area_on_click(ui, FocusArea::SidePanel);
             ui.strong(self.sidebar_view.label());
             ui.separator();
             match self.sidebar_view {
@@ -111,6 +163,9 @@ impl ViewerApp {
                 SidebarView::Projects => self.show_projects(ui),
             }
         });
+        if self.focus_area == FocusArea::SidePanel {
+            paint_focus_outline(ui, panel.response.rect);
+        }
     }
 
     fn show_projects(&mut self, ui: &mut egui::Ui) {
@@ -118,7 +173,7 @@ impl ViewerApp {
         let save_clicked = ui
             .horizontal(|ui| {
                 let save_button = ui.add_enabled(current_folder.is_some(), egui::Button::new("현재 폴더 저장"));
-                help_icon(ui).on_hover_text("끌어서 순서 변경\n우클릭: 이름 변경 / 삭제");
+                help_icon(ui).on_hover_text("끌어서 순서 변경\n우클릭: 이름 변경 / 삭제\n↑↓ 고르기, Enter·Space 열기 (Alt+2로 포커스)");
                 save_button.on_disabled_hover_text("탐색기에서 폴더를 먼저 여세요").clicked()
             })
             .inner;
@@ -131,7 +186,25 @@ impl ViewerApp {
         }
         ui.separator();
 
+        // 키보드: ↑↓ 고르기, Enter·Space 열기. 항목 수를 미리 알므로 그리기 전에 처리해 이번 프레임에 반영한다.
         let mut action = None;
+        let mut cursor_moved = false;
+        if side_list_has_keyboard(self, ui.ctx()) && self.renaming_project.is_none() {
+            let count = self.config.projects.len();
+            let current = self.project_cursor.filter(|&index| index < count);
+            if let Some(index) = list_navigation(ui.ctx(), current, count) {
+                self.project_cursor = Some(index);
+                cursor_moved = true;
+            }
+            if let Some(index) = current
+                && pressed_open_key(ui.ctx()).is_some()
+            {
+                action = Some(ProjectAction::Open(index));
+            }
+        }
+        // 키보드로 고르는 항목은 사이드 패널에 포커스가 있을 때만 테두리로 보여준다.
+        let cursor = self.project_cursor.filter(|_| self.focus_area == FocusArea::SidePanel);
+
         let mut row_rects = Vec::new();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for (index, project) in self.config.projects.iter().enumerate() {
@@ -155,6 +228,12 @@ impl ViewerApp {
                     .on_hover_text(project.path.display().to_string());
                 if response.clicked() {
                     action = Some(ProjectAction::Open(index));
+                }
+                if cursor == Some(index) {
+                    paint_focus_outline(ui, response.rect);
+                    if cursor_moved {
+                        response.scroll_to_me(None);
+                    }
                 }
                 if response.drag_started() {
                     self.dragging_project = Some(index);
@@ -180,6 +259,7 @@ impl ViewerApp {
 
         match action {
             Some(ProjectAction::Open(index)) => {
+                self.project_cursor = Some(index);
                 let path = self.config.projects[index].path.clone();
                 if path.is_dir() {
                     self.switch_folder(path, ui.ctx());

@@ -34,6 +34,12 @@ pub struct TerminalViewState {
     is_dragged: bool,
     scroll_pixels: f32,
     current_mouse_position_on_grid: TerminalGridPoint,
+    /// md_light 추가: IME로 조합 중인 글자. 커서 위치에 덧그린다.
+    /// Preedit 이벤트는 조합 상태가 바뀔 때만 오므로 프레임 사이에 기억해 둔다.
+    ime_preedit: String,
+    /// md_light 추가: 이 터미널에서 조합을 시작했는지. 다른 입력란(탭 이름 바꾸기 등)에서 조합하던 글자는
+    /// 그 입력란이 포커스를 놓은 뒤에 확정(Commit)이 도착해 터미널에 중복으로 들어가므로, 터미널이 시작한 조합만 받는다.
+    ime_composing: bool,
 }
 
 pub struct TerminalView<'a> {
@@ -199,6 +205,11 @@ impl<'a> TerminalView<'a> {
                     &modifiers,
                     pressed,
                 )),
+                // md_light 추가: IME 이벤트를 키 이벤트와 같은 루프에서 들어온 순서대로 처리한다.
+                // 따로 처리하면 같은 프레임에 온 Space·Enter가 확정 글자보다 먼저 셸에 들어가 "한글 "이 "한 글"이 된다.
+                egui::Event::Ime(ime_event) => {
+                    input_actions.push(process_ime_event(state, ime_event))
+                },
                 egui::Event::PointerMoved(pos) => {
                     input_actions = process_mouse_move(
                         state,
@@ -352,7 +363,86 @@ impl<'a> TerminalView<'a> {
             }
         }
 
+        // md_light 추가: IME 위치를 egui에 알리고(그래야 창의 IME가 켜지고 후보 창이 커서 옆에 뜬다),
+        // 조합 중인 글자를 커서 칸에 덧그린다. 위치는 화면 격자와 같은 칸 크기·스크롤 위치로 계산한다.
+        if layout.has_focus() {
+            let cursor = content.grid.cursor.point;
+            let line = cursor.line.0 + content.grid.display_offset() as i32;
+            let cursor_rect = Rect::from_min_size(
+                Pos2::new(
+                    layout_min.x + cell_width * cursor.column.0 as f32,
+                    layout_min.y + cell_height * line as f32,
+                ),
+                Vec2::new(cell_width, cell_height),
+            );
+            layout.ctx.output_mut(|o| {
+                o.ime = Some(egui::output::IMEOutput {
+                    rect: layout.rect,
+                    cursor_rect,
+                    should_interrupt_composition: false,
+                })
+            });
+            if !state.ime_preedit.is_empty() {
+                let galley = painter.layout_no_wrap(
+                    state.ime_preedit.clone(),
+                    self.font.font_type(),
+                    egui::Color32::BLACK,
+                );
+                // 터미널처럼 칸 단위 너비로 그린다(한글은 두 칸).
+                let width =
+                    (galley.size().x / cell_width).ceil().max(1.0) * cell_width;
+                let rect = Rect::from_min_size(
+                    cursor_rect.min,
+                    Vec2::new(width, cell_height),
+                );
+                shapes.push(Shape::Rect(RectShape::filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    egui::Color32::from_rgb(255, 230, 120),
+                )));
+                let text_pos = Pos2::new(
+                    rect.center().x - galley.size().x / 2.0,
+                    rect.top(),
+                );
+                shapes.push(Shape::galley(
+                    text_pos,
+                    galley,
+                    egui::Color32::BLACK,
+                ));
+            }
+        } else {
+            // 포커스를 다시 얻을 때 예전 조합 상태가 남아 있지 않게 비운다.
+            state.ime_preedit.clear();
+            state.ime_composing = false;
+        }
+
         painter.extend(shapes);
+    }
+}
+
+/// md_light 추가: 확정된 글자(Commit)는 셸에 쓰고, 조합 중인 글자(Preedit)는 기억해 두었다가 덧그린다.
+fn process_ime_event(
+    state: &mut TerminalViewState,
+    event: egui::ImeEvent,
+) -> InputAction {
+    match event {
+        egui::ImeEvent::Preedit { text, .. } => {
+            // 확정 직전에 빈 Preedit가 오므로, 빈 값으로는 조합 시작 여부를 지우지 않는다.
+            state.ime_composing |= !text.is_empty();
+            state.ime_preedit = text;
+            InputAction::Ignore
+        },
+        egui::ImeEvent::Commit(text) => {
+            let write = state.ime_composing && !text.is_empty();
+            state.ime_composing = false;
+            state.ime_preedit.clear();
+            if write {
+                InputAction::BackendCall(BackendCommand::Write(text.into_bytes()))
+            } else {
+                InputAction::Ignore
+            }
+        },
+        _ => InputAction::Ignore,
     }
 }
 

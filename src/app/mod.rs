@@ -1,6 +1,7 @@
 mod confirm;
 mod editor;
 mod explorer;
+mod focus;
 mod folder_switch;
 mod git_view;
 mod search;
@@ -24,7 +25,8 @@ use crate::title_bar;
 use crate::tree::Node;
 use confirm::{AfterClose, Confirm};
 use editor::{Tab, TabKind, TabRename};
-use explorer::{FileClipboard, FileRename};
+use explorer::{ExplorerState, FileClipboard, FileRename};
+use focus::FocusArea;
 use search::SearchPanel;
 use sidebar::{ProjectRename, SidebarView};
 use text_editor::{FindBar, GotoLine, Jump, TextView};
@@ -46,6 +48,14 @@ pub struct ViewerApp {
     /// git_watcher를 만든 폴더. 탐색기 폴더가 바뀌면 감시를 다시 시작한다.
     watched_folder: Option<PathBuf>,
     sidebar_view: SidebarView,
+    /// 키보드 입력을 받는 영역.
+    focus_area: FocusArea,
+    /// 아이콘 바에서 키보드로 고르고 있는 항목의 순서.
+    activity_cursor: usize,
+    /// 프로젝트 목록에서 키보드로 고르고 있는 항목의 순서.
+    project_cursor: Option<usize>,
+    /// 탐색기의 선택 항목과 되돌리기 기록.
+    explorer: ExplorerState,
     tabs: Vec<Tab>,
     active_tab: Option<u64>,
     renaming_tab: Option<TabRename>,
@@ -89,6 +99,10 @@ impl ViewerApp {
             git_watcher: None,
             watched_folder: None,
             sidebar_view: SidebarView::Explorer,
+            focus_area: FocusArea::Editor,
+            activity_cursor: 0,
+            project_cursor: None,
+            explorer: ExplorerState::default(),
             tabs: Vec::new(),
             active_tab: None,
             renaming_tab: None,
@@ -166,7 +180,8 @@ impl ViewerApp {
     }
 
     /// 파일을 열고 편집 화면에서 line번째 줄(1부터)의 [start, end) 글자를 선택한다. 검색 결과에서 쓴다.
-    fn open_file_at(&mut self, path: &Path, line: usize, start: usize, end: usize) {
+    /// focus_editor면 편집기에 포커스를 주고, 아니면 키보드는 검색 목록에 남긴다.
+    fn open_file_at(&mut self, path: &Path, line: usize, start: usize, end: usize, focus_editor: bool) {
         self.open_file(path);
         let Some(TabKind::Document { document, editing_markdown, view, .. }) = self.active_tab_mut().map(|t| &mut t.kind)
         else {
@@ -177,7 +192,10 @@ impl ViewerApp {
         }
         *editing_markdown = true;
         let line_start = text_match::line_start_char(&document.text, line);
-        view.jump = Some(Jump { start: line_start + start, end: line_start + end, focus: true });
+        view.jump = Some(Jump { start: line_start + start, end: line_start + end, focus: focus_editor });
+        if focus_editor {
+            self.focus_area = FocusArea::Editor;
+        }
     }
 
     /// 탐색기에 연 폴더에서 셸을 새 탭으로 띄운다.
@@ -234,12 +252,15 @@ impl ViewerApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        // 탭 이동은 터미널 탭에서도 쓰도록, 셸보다 먼저 가로챈다.
-        if ctx.input_mut(|i| i.consume_shortcut(&PREVIOUS_TAB)) {
-            self.activate_neighbor_tab(false);
-        }
-        if ctx.input_mut(|i| i.consume_shortcut(&NEXT_TAB)) {
-            self.activate_neighbor_tab(true);
+        self.handle_focus_shortcuts(ctx);
+        // 탭 이동은 편집 영역에서만 쓴다. 터미널 탭에서도 쓰도록 셸보다 먼저 가로챈다.
+        if self.focus_area == FocusArea::Editor {
+            if ctx.input_mut(|i| i.consume_shortcut(&PREVIOUS_TAB)) {
+                self.activate_neighbor_tab(false);
+            }
+            if ctx.input_mut(|i| i.consume_shortcut(&NEXT_TAB)) {
+                self.activate_neighbor_tab(true);
+            }
         }
         // 터미널에서는 Ctrl+S, Ctrl+E를 셸이 써야 하므로 파일 탭일 때만 가로챈다.
         if self.active_tab_ref().and_then(Tab::document).is_some() {
@@ -253,6 +274,7 @@ impl ViewerApp {
             }
             // 찾기·줄 이동은 편집 화면에서만 되므로 md 보기 중이면 편집으로 바꾼다.
             if ctx.input_mut(|i| i.consume_shortcut(&FIND)) {
+                self.focus_area = FocusArea::Editor;
                 self.show_editing_view();
                 match &mut self.find {
                     Some(bar) => bar.focus(),
@@ -260,6 +282,7 @@ impl ViewerApp {
                 }
             }
             if ctx.input_mut(|i| i.consume_shortcut(&GOTO_LINE)) {
+                self.focus_area = FocusArea::Editor;
                 self.show_editing_view();
                 self.goto_line = Some(GotoLine::new());
             }
@@ -308,6 +331,10 @@ impl ViewerApp {
 }
 
 impl eframe::App for ViewerApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.filter_raw_input(raw_input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.title_bar_dark_mode != Some(self.config.dark_mode) {

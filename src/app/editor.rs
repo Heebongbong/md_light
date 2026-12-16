@@ -1,10 +1,11 @@
 //! 우측 편집 영역: 탭 바와 탭 내용(파일 또는 터미널).
 
 use eframe::egui;
-use egui_term::{BackendCommand, TerminalBackend, TerminalView};
+use egui_term::{TerminalBackend, TerminalView};
 
 use super::ViewerApp;
 use super::confirm::AfterClose;
+use super::focus::FocusArea;
 use super::git_view::{self, GitView};
 use super::text_editor::{self, FindBar, GotoLine, TextView};
 use crate::config::{Config, TextLayout};
@@ -111,7 +112,7 @@ pub const GIT_ICON: &str = "🔀";
 
 /// md 보기/편집 전환 옆 (?)에 마우스를 올리면 보여주는 단축키 안내.
 const SHORTCUT_HELP: &str =
-    "Ctrl+E  보기 ↔ 편집 전환\nCtrl+S  저장\nCtrl+F  찾기·바꾸기\nCtrl+G  줄 이동\nCtrl+휠  글자 크기\nAlt+←/→  이전·다음 탭";
+    "Ctrl+E  보기 ↔ 편집 전환\nCtrl+S  저장\nCtrl+F  찾기·바꾸기\nCtrl+G  줄 이동\nCtrl+휠  글자 크기\nAlt+←/→  이전·다음 탭\nAlt+1/2/3  아이콘 바·사이드 패널·편집 영역으로 이동";
 
 /// 탭 우클릭 메뉴의 닫기 범위.
 #[derive(Clone, Copy)]
@@ -157,6 +158,8 @@ impl ViewerApp {
     pub(super) fn show_editor(&mut self, ui: &mut egui::Ui) {
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::symmetric(14, 10));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            self.focus_area_on_click(ui, FocusArea::Editor);
+            let focused = self.focus_area == FocusArea::Editor;
             self.show_tab_bar(ui);
             let Some(index) = self.tabs.iter().position(|tab| Some(tab.id) == self.active_tab) else {
                 ui.centered_and_justified(|ui| ui.weak("탐색기에서 파일을 열거나 + 로 터미널을 여세요"));
@@ -170,7 +173,7 @@ impl ViewerApp {
                 }
                 TabKind::Terminal { .. } => {
                     if let Some(backend) = self.terminals.get_mut(tab.id) {
-                        show_terminal(ui, backend);
+                        show_terminal(ui, backend, focused);
                     }
                 }
                 TabKind::Settings => {
@@ -427,7 +430,8 @@ fn show_document(
     }
 }
 
-fn show_terminal(ui: &mut egui::Ui, backend: &mut TerminalBackend) {
+/// focused: 편집 영역에 포커스가 있는지. 아니면 키보드를 가져가지 않는다(탐색기 단축키 등이 셸로 새지 않게).
+fn show_terminal(ui: &mut egui::Ui, backend: &mut TerminalBackend, focused: bool) {
     // 터미널은 매 프레임 키보드 포커스를 가져가므로, 다른 입력란(탭·프로젝트 이름 바꾸기, 검색 등)이
     // 포커스를 갖고 있으면 빼앗지 않는다. 터미널 위젯 id는 그려야 알 수 있어서 지난 프레임 값을 쓴다.
     let widget_id_key = egui::Id::new(("terminal_widget_id", backend.id()));
@@ -441,75 +445,12 @@ fn show_terminal(ui: &mut egui::Ui, backend: &mut TerminalBackend) {
     if other_had_focus && !other_has_focus {
         ui.ctx().request_repaint();
     }
-    let take_focus = !other_has_focus && !other_had_focus;
+    let take_focus = focused && !other_has_focus && !other_had_focus;
     let view = TerminalView::new(ui, backend).set_focus(take_focus).set_size(ui.available_size());
     let response = ui.add(view);
     ui.data_mut(|d| d.insert_temp(widget_id_key, response.id));
     // egui는 방향키·Tab으로 포커스를 옆 위젯으로 옮기므로, 터미널에서는 이 키들을 셸이 받도록 묶어 둔다.
     let all_keys = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
     ui.memory_mut(|m| m.set_focus_lock_filter(response.id, all_keys));
-    let ime_state_key = egui::Id::new(("terminal_ime", backend.id()));
-    if response.has_focus() {
-        handle_ime(ui, backend, response.rect, ime_state_key);
-    } else {
-        // 포커스를 다시 얻을 때 예전 조합 상태가 남아 있지 않게 비운다.
-        ui.data_mut(|d| d.remove::<ImeState>(ime_state_key));
-    }
-}
-
-/// 터미널 하나의 IME 조합 상태. Preedit 이벤트는 조합 상태가 바뀔 때만 오므로 프레임 사이에 기억해 둔다.
-#[derive(Clone, Default)]
-struct ImeState {
-    /// 조합 중인 글자. 커서 위치에 덧그린다.
-    preedit: String,
-    /// 이 터미널에서 조합을 시작했는지. 다른 입력란(탭 이름 바꾸기 등)에서 조합하던 글자는
-    /// 그 입력란이 포커스를 놓은 뒤에 확정(Commit)이 도착해 터미널에 중복으로 들어가므로, 터미널이 시작한 조합만 받는다.
-    composing: bool,
-}
-
-/// egui_term은 IME(한글 등 조합 입력)를 처리하지 않아서 여기서 보완한다.
-/// - IME 위치를 egui에 알려야 eframe가 창의 IME를 켠다(조합 후보 창도 커서 옆에 뜬다).
-/// - 조합이 끝난 글자(Commit)를 셸에 쓰고, 조합 중인 글자(Preedit)는 커서 위치에 덧그린다.
-fn handle_ime(ui: &mut egui::Ui, backend: &mut TerminalBackend, terminal_rect: egui::Rect, state_key: egui::Id) {
-    // egui_term 기본 글꼴과 같은 크기로 글자 칸 크기를 잰다.
-    let font = egui::FontId::monospace(14.0);
-    let cell = ui.fonts_mut(|f| egui::vec2(f.glyph_width(&font, 'm'), f.row_height(&font)));
-    let cursor = backend.last_content().grid.cursor.point;
-    let cursor_pos = terminal_rect.min + egui::vec2(cursor.column.0 as f32 * cell.x, cursor.line.0 as f32 * cell.y);
-    let cursor_rect = egui::Rect::from_min_size(cursor_pos, cell);
-    ui.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: terminal_rect, cursor_rect, should_interrupt_composition: false }));
-
-    let mut state: ImeState = ui.data(|d| d.get_temp(state_key)).unwrap_or_default();
-    let mut committed = String::new();
-    ui.input(|i| {
-        for event in &i.events {
-            match event {
-                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                    // 확정 직전에 빈 Preedit가 오므로, 빈 값으로는 조합 시작 여부를 지우지 않는다.
-                    state.composing |= !text.is_empty();
-                    state.preedit = text.clone();
-                }
-                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                    if state.composing {
-                        committed.push_str(text);
-                    }
-                    state.composing = false;
-                    state.preedit.clear();
-                }
-                _ => {}
-            }
-        }
-    });
-    if !committed.is_empty() {
-        backend.process_command(BackendCommand::Write(committed.into_bytes()));
-    }
-
-    if !state.preedit.is_empty() {
-        let painter = ui.painter();
-        let galley = painter.layout_no_wrap(state.preedit.clone(), font, egui::Color32::BLACK);
-        let rect = egui::Rect::from_min_size(cursor_pos, galley.size());
-        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(255, 230, 120));
-        painter.galley(cursor_pos, galley, egui::Color32::BLACK);
-    }
-    ui.data_mut(|d| d.insert_temp(state_key, state));
+    // 한글 등 IME 입력은 egui_term(vendor) 안에서 다른 키와 같은 순서로 처리한다.
 }

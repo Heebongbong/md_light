@@ -6,7 +6,10 @@
 #   2. src/view.rs process_input() — 키보드 입력은 마우스 포인터가 터미널 밖에 있어도 받는다.
 #   3. src/view.rs process_keyboard_event(), paste_bytes() — Windows Terminal식 Ctrl+C(선택 있으면 복사)·Ctrl+V(붙여넣기),
 #      Ctrl+X를 ^X로 전달. src/backend/mod.rs take_selection_text() — 여러 줄 선택을 줄바꿈까지 살려 복사.
-# 원본을 업데이트할 때는 위 세 곳을 다시 고쳐야 한다.
+#   4. src/view.rs process_input(), process_ime_event(), show() 끝 — IME(한글) 입력. 확정 글자를 키 이벤트와
+#      같은 순서로 셸에 쓰고, 조합 중인 글자를 커서 칸에 덧그린다. 원본은 IME를 처리하지 않는다.
+#   5. src/backend/mod.rs url_regex — 링크 끝의 '를 주소에서 뺀다.
+# 원본을 업데이트할 때는 위 다섯 곳을 다시 고쳐야 한다.
 
 [package]
 name = "egui_term"

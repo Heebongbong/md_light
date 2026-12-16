@@ -1,6 +1,7 @@
 //! 텍스트 편집 화면: 줄 번호, 찾기·바꾸기(Ctrl+F), 줄 이동(Ctrl+G).
 
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use eframe::egui;
@@ -70,6 +71,11 @@ enum FindCommand {
     Close,
 }
 
+/// 파일 편집기(TextEdit)의 id. 포커스 영역을 옮길 때 편집기에 포커스를 주는 데도 쓴다.
+pub fn editor_id(path: &Path) -> egui::Id {
+    egui::Id::new(("text_editor", path))
+}
+
 /// 찾기·줄 이동 막대와 편집기를 그린다. 내용이 바뀌었으면 true.
 pub fn show(
     ui: &mut egui::Ui,
@@ -93,7 +99,7 @@ pub fn show(
         }
     }
 
-    let id = egui::Id::new(("text_editor", &document.path));
+    let id = editor_id(&document.path);
     if let Some(jump) = &view.jump {
         let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(jump.start), CCursor::new(jump.end))));

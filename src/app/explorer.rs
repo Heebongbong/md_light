@@ -1,4 +1,5 @@
 //! 사이드 패널의 탐색기: 폴더 트리와 우클릭 메뉴(이름 변경·잘라내기·복사·붙여넣기·삭제 등).
+//! 사이드 패널에 포커스가 있으면 키보드로도 다룬다(↑↓←→ 이동, Enter 열기, F2, Delete, Ctrl+C/X/V/Z).
 
 use std::path::{Path, PathBuf};
 
@@ -6,12 +7,20 @@ use eframe::egui;
 
 use super::ViewerApp;
 use super::confirm::Confirm;
+use super::editor::help_icon;
+use super::focus::{FocusArea, OpenKey, list_navigation, pressed_open_key, set_collapsing_open, side_list_has_keyboard};
 use crate::file_ops;
 use crate::git_status::GitStatus;
 use crate::git_watch::GitWatcher;
-use crate::tree::TreeAction;
+use crate::tree::{ShowOptions, TreeAction, TreeRow};
 
-/// 잘라내기·복사로 기억해 둔 항목. 프로그램 안에서만 쓰며 Windows 클립보드와는 별개다.
+const KEYBOARD_HELP: &str = "사이드 패널에 포커스가 있을 때 (Alt+2)\n\
+↑↓  이동    ←→  접기·펼치기\n\
+Enter  열고 편집 영역으로 이동    Space  열기\n\
+F2  이름 변경    Delete  삭제\n\
+Ctrl+C/X/V  복사·잘라내기·붙여넣기    Ctrl+Z  되돌리기";
+
+/// 잘라내기·복사로 기억해 둔 항목. 붙여넣기는 프로그램 안에서만 되며 Windows 탐색기로는 붙여넣을 수 없다.
 pub struct FileClipboard {
     path: PathBuf,
     cut: bool,
@@ -25,6 +34,28 @@ pub struct FileRename {
     focus_given: bool,
 }
 
+#[derive(Default)]
+pub struct ExplorerState {
+    /// 선택한 항목. 파일을 열거나 탭을 바꾸면 그 파일로 따라간다.
+    selection: Option<PathBuf>,
+    /// 키보드로 선택을 옮겼으니 다음에 그릴 때 선택 항목이 보이게 스크롤한다.
+    scroll_to_selection: bool,
+    /// 선택이 마지막으로 따라간 활성 탭의 파일. 탭이 바뀐 것을 알아내는 데 쓴다.
+    followed_document: Option<PathBuf>,
+    /// 되돌리기(Ctrl+Z)용 파일 작업 기록. 마지막 작업이 끝에 있다.
+    undo: Vec<FileUndo>,
+}
+
+/// 되돌릴 수 있는 파일 작업.
+enum FileUndo {
+    /// 이름 변경이나 잘라내기·붙여넣기로 from에서 to로 옮겼다.
+    Moved { from: PathBuf, to: PathBuf },
+    /// 복사·붙여넣기로 만든 항목.
+    Copied(PathBuf),
+    /// 휴지통으로 보냈다. 되살리기는 지원하지 않고 안내만 한다.
+    Deleted,
+}
+
 impl ViewerApp {
     pub(super) fn show_explorer(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
@@ -36,29 +67,53 @@ impl ViewerApp {
                 self.watched_folder = None;
                 self.refresh_tree();
             }
+            help_icon(ui).on_hover_text(KEYBOARD_HELP);
         });
         ui.separator();
 
-        let selected = self.active_tab_ref().and_then(|tab| tab.document()).map(|d| d.path.clone());
-        let can_paste = self.file_clipboard.is_some();
-        let mut action = None;
+        // 탭을 바꾸거나 검색 결과로 파일을 열면 선택도 그 파일로 따라간다.
+        let active_document = self.active_tab_ref().and_then(|tab| tab.document()).map(|d| d.path.clone());
+        if active_document != self.explorer.followed_document {
+            if active_document.is_some() {
+                self.explorer.selection = active_document.clone();
+                self.explorer.scroll_to_selection = true;
+            }
+            self.explorer.followed_document = active_document;
+        }
+
+        let options = ShowOptions {
+            selected: self.explorer.selection.as_deref(),
+            can_paste: self.file_clipboard.is_some(),
+            git: &self.git_status,
+            scroll_to_selected: self.explorer.scroll_to_selection,
+        };
+        let mut output = None;
         // 이름은 한 줄로 보여주고 넘치면 "…"로 자른다. 가로 스크롤이 있으면 폭이 무한이라 자를 수 없으므로 세로만 스크롤한다.
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             if let Some(tree) = self.tree.as_mut() {
-                action = tree.show(ui, selected.as_deref(), can_paste, &self.git_status);
+                output = Some(tree.show(ui, &options));
             }
         });
-        if let Some(action) = action {
-            self.handle_tree_action(action);
+        self.explorer.scroll_to_selection = false;
+        if let Some(output) = output {
+            if let Some(action) = output.action {
+                self.handle_tree_action(action, ui.ctx());
+            }
+            self.handle_explorer_keys(ui.ctx(), &output.rows);
         }
         self.show_rename_dialog(ui.ctx());
     }
 
-    fn handle_tree_action(&mut self, action: TreeAction) {
+    fn handle_tree_action(&mut self, action: TreeAction, ctx: &egui::Context) {
         let result = match action {
+            TreeAction::Select(path) => {
+                self.explorer.selection = Some(path);
+                Ok(())
+            }
             TreeAction::Open(path) => {
                 self.open_file(&path);
+                self.explorer.selection = Some(path);
                 Ok(())
             }
             TreeAction::Rename(path) => {
@@ -69,11 +124,11 @@ impl ViewerApp {
             TreeAction::OpenWithDefaultApp(path) => file_ops::open_with_default_app(&path),
             TreeAction::Reveal(path) => file_ops::reveal_in_explorer(&path),
             TreeAction::Cut(path) => {
-                self.file_clipboard = Some(FileClipboard { path, cut: true });
+                self.remember_for_paste(path, true, ctx);
                 Ok(())
             }
             TreeAction::Copy(path) => {
-                self.file_clipboard = Some(FileClipboard { path, cut: false });
+                self.remember_for_paste(path, false, ctx);
                 Ok(())
             }
             TreeAction::Paste(dir) => self.paste_into(&dir),
@@ -87,6 +142,119 @@ impl ViewerApp {
         }
     }
 
+    fn remember_for_paste(&mut self, path: PathBuf, cut: bool, ctx: &egui::Context) {
+        // egui는 Windows 클립보드에 글자가 없으면 Ctrl+V를 알려주지 않으므로, 경로를 글자로도 넣어 둔다.
+        ctx.copy_text(path.display().to_string());
+        self.file_clipboard = Some(FileClipboard { path, cut });
+    }
+
+    /// 사이드 패널에 포커스가 있을 때의 탐색기 키보드 조작. rows는 이번 프레임에 그린 행들이다(첫 행이 루트).
+    fn handle_explorer_keys(&mut self, ctx: &egui::Context, rows: &[TreeRow]) {
+        if !side_list_has_keyboard(self, ctx) || self.renaming_file.is_some() || rows.is_empty() {
+            return;
+        }
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+        let current = self.explorer.selection.as_ref().and_then(|path| rows.iter().position(|row| &row.path == path));
+        let last = rows.len() - 1;
+        let mut select = list_navigation(ctx, current, rows.len());
+        let mut action = None;
+        let mut focus_editor = false;
+        if let Some(index) = current {
+            let row = &rows[index];
+            // →: 접힌 폴더는 펼치고, 펼친 폴더는 첫 항목으로 간다.
+            if pressed(egui::Key::ArrowRight)
+                && let Some(folder) = &row.folder
+            {
+                if folder.open {
+                    select = Some((index + 1).min(last));
+                } else {
+                    set_collapsing_open(ctx, folder.state_id, true);
+                }
+            }
+            // ←: 펼친 폴더는 접고, 아니면 부모 폴더로 간다.
+            if pressed(egui::Key::ArrowLeft) {
+                match &row.folder {
+                    Some(folder) if folder.open => set_collapsing_open(ctx, folder.state_id, false),
+                    _ => {
+                        if let Some(parent) = rows[..index].iter().rposition(|r| r.depth + 1 == row.depth) {
+                            select = Some(parent);
+                        }
+                    }
+                }
+            }
+            // 파일은 열고(Enter면 편집 영역으로 이동), 폴더는 접고 편다.
+            if let Some(key) = pressed_open_key(ctx) {
+                match &row.folder {
+                    Some(folder) => set_collapsing_open(ctx, folder.state_id, !folder.open),
+                    None => {
+                        action = Some(TreeAction::Open(row.path.clone()));
+                        focus_editor = key == OpenKey::Enter;
+                    }
+                }
+            }
+            // 루트 폴더는 이름 변경·삭제·복사·잘라내기를 할 수 없다.
+            if row.depth > 0 {
+                if pressed(egui::Key::F2) {
+                    action = Some(TreeAction::Rename(row.path.clone()));
+                }
+                if pressed(egui::Key::Delete) {
+                    action = Some(TreeAction::Delete(row.path.clone()));
+                }
+                // egui는 Ctrl+C/X를 키가 아니라 Copy/Cut 이벤트로 넘겨준다.
+                if take_event(ctx, |e| matches!(e, egui::Event::Copy)) {
+                    action = Some(TreeAction::Copy(row.path.clone()));
+                }
+                if take_event(ctx, |e| matches!(e, egui::Event::Cut)) {
+                    action = Some(TreeAction::Cut(row.path.clone()));
+                }
+            }
+        }
+        if take_event(ctx, |e| matches!(e, egui::Event::Paste(_))) {
+            // 폴더를 골랐으면 그 안에, 파일이면 그 파일이 있는 폴더에, 선택이 없으면 루트에 넣는다.
+            let row = &rows[current.unwrap_or(0)];
+            let dir = match (&row.folder, row.path.parent()) {
+                (None, Some(parent)) => parent.to_path_buf(),
+                _ => row.path.clone(),
+            };
+            action = Some(TreeAction::Paste(dir));
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            self.undo_file_operation();
+        }
+        if let Some(index) = select {
+            self.explorer.selection = Some(rows[index].path.clone());
+            self.explorer.scroll_to_selection = true;
+            ctx.request_repaint();
+        }
+        if let Some(action) = action {
+            self.handle_tree_action(action, ctx);
+        }
+        // 파일을 연 뒤에 옮겨야 새 탭의 편집기에 포커스가 간다.
+        if focus_editor {
+            self.move_focus_to(FocusArea::Editor, ctx);
+        }
+    }
+
+    /// 마지막 파일 작업을 되돌린다.
+    fn undo_file_operation(&mut self) {
+        let Some(operation) = self.explorer.undo.pop() else {
+            self.status = Some("되돌릴 파일 작업이 없습니다".to_owned());
+            return;
+        };
+        let result = match operation {
+            FileUndo::Moved { from, to } => file_ops::move_to(&to, &from).map(|()| {
+                self.update_open_paths(&to, &from);
+                self.explorer.selection = Some(from);
+            }),
+            FileUndo::Copied(path) => file_ops::move_to_recycle_bin(&path),
+            FileUndo::Deleted => Err("삭제한 항목은 Windows 휴지통에서 복원하세요".to_owned()),
+        };
+        match result {
+            Ok(()) => self.refresh_tree(),
+            Err(e) => self.status = Some(e),
+        }
+    }
+
     fn paste_into(&mut self, dir: &Path) -> Result<(), String> {
         let Some(clipboard) = &self.file_clipboard else { return Ok(()) };
         if clipboard.cut {
@@ -94,9 +262,15 @@ impl ViewerApp {
             let target = file_ops::move_into(&source, dir)?;
             // 잘라낸 항목은 한 번만 붙여넣을 수 있다.
             self.file_clipboard = None;
-            self.update_open_paths(&source, &target);
+            if target != source {
+                self.update_open_paths(&source, &target);
+                self.explorer.undo.push(FileUndo::Moved { from: source, to: target.clone() });
+            }
+            self.explorer.selection = Some(target);
         } else {
-            file_ops::copy_into(&clipboard.path, dir)?;
+            let target = file_ops::copy_into(&clipboard.path, dir)?;
+            self.explorer.undo.push(FileUndo::Copied(target.clone()));
+            self.explorer.selection = Some(target);
         }
         self.refresh_tree();
         Ok(())
@@ -105,6 +279,7 @@ impl ViewerApp {
     /// 확인 창에서 "삭제"를 눌렀을 때 실제로 휴지통으로 옮긴다.
     pub(super) fn delete_to_recycle_bin(&mut self, path: &Path) -> Result<(), String> {
         file_ops::move_to_recycle_bin(path)?;
+        self.explorer.undo.push(FileUndo::Deleted);
         if self.file_clipboard.as_ref().is_some_and(|c| c.path.starts_with(path)) {
             self.file_clipboard = None;
         }
@@ -135,6 +310,10 @@ impl ViewerApp {
                 Ok(target) => {
                     self.renaming_file = None;
                     self.update_open_paths(&path, &target);
+                    if target != path {
+                        self.explorer.undo.push(FileUndo::Moved { from: path, to: target.clone() });
+                    }
+                    self.explorer.selection = Some(target);
                     self.refresh_tree();
                 }
                 Err(e) => self.status = Some(e),
@@ -185,4 +364,13 @@ impl ViewerApp {
         self.reload_git_status();
         self.mark_git_log_stale();
     }
+}
+
+/// 이번 프레임 입력에서 조건에 맞는 이벤트를 빼내고, 있었는지 반환한다.
+fn take_event(ctx: &egui::Context, matches: impl Fn(&egui::Event) -> bool) -> bool {
+    ctx.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| !matches(event));
+        input.events.len() != before
+    })
 }

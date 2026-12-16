@@ -1,4 +1,4 @@
-//! 탐색기 우클릭 메뉴의 파일 작업.
+//! 탐색기의 파일 작업(우클릭 메뉴·단축키).
 
 use std::fs;
 use std::io;
@@ -19,8 +19,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     }
     let target = path.with_file_name(new_name);
     // 대소문자만 바꾸는 경우는 Windows에서 같은 파일로 보이므로 존재 검사를 건너뛴다.
-    let only_case_changed = target.to_string_lossy().eq_ignore_ascii_case(&path.to_string_lossy());
-    if target.exists() && !only_case_changed {
+    if target.exists() && !only_case_differs(path, &target) {
         return Err("같은 이름이 이미 있습니다".to_owned());
     }
     fs::rename(path, &target).map_err(|e| format!("이름 변경 실패: {e}"))?;
@@ -42,13 +41,26 @@ pub fn move_into(source: &Path, dir: &Path) -> Result<PathBuf, String> {
     }
     check_not_into_itself(source, dir)?;
     let target = unique_target(source, dir);
+    move_to(source, &target)?;
+    Ok(target)
+}
+
+/// source를 target 경로로 옮긴다(이름 변경 포함). target이 이미 있으면 실패한다. 되돌리기에서 쓴다.
+pub fn move_to(source: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() && !only_case_differs(source, target) {
+        return Err(format!("같은 이름이 이미 있습니다: {}", target.display()));
+    }
     // 다른 드라이브로는 rename이 안 되므로 복사한 뒤 원본을 지운다.
-    let moved = fs::rename(source, &target).or_else(|_| {
-        copy_recursively(source, &target)?;
+    let moved = fs::rename(source, target).or_else(|_| {
+        copy_recursively(source, target)?;
         if source.is_dir() { fs::remove_dir_all(source) } else { fs::remove_file(source) }
     });
-    moved.map_err(|e| format!("이동 실패: {e}"))?;
-    Ok(target)
+    moved.map_err(|e| format!("이동 실패: {e}"))
+}
+
+/// 대소문자만 다른 경로는 Windows에서 같은 파일로 보인다.
+fn only_case_differs(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
 /// 휴지통으로 보낸다(영구 삭제하지 않는다).
